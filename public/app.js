@@ -1,9 +1,9 @@
 import { settings, rooms, climateDevices, sensorGroups } from "./config.js";
 import { connectFirebase } from "./data.js";
 import {
-  MIN, HOUR, DAY, hhmm, fmtDur, fmtHours, relDay, startOfDay, addDays, dayKey,
-  outagesFromEvents, lastEvent, scheduleNow, plannedForDay, plannedRange, clip,
-  classifyOutage, batteryEstimate, flattenHistory, outageStats, num,
+  MIN, HOUR, DAY, hhmm, fmtDur, fmtHours, relDay, startOfDay, addDays,
+  outagesFromEvents, gridSince, scheduleNow, plannedForDay, plannedRange, planSegments, clip,
+  batteryEstimate, flattenHistory, outageStats, num, loadWatts,
 } from "./logic.js";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -12,7 +12,7 @@ const nf = (v, d = 0) => (v == null ? "—" : Number(v).toLocaleString("uk-UA", 
 
 let state = null;
 let api = null;
-let ui = { day: 0, logPage: 0, panel: "status" }; // panel: активна вкладка (стан/керування/електрика)
+let ui = { day: 0, panel: "status" }; // panel: активна вкладка (стан/керування/електрика)
 const chartData = new Map();
 
 // =============================== boot ===============================
@@ -67,7 +67,7 @@ function render() {
   const planned7 = plannedRange(addDays(startOfDay(t), -6), addDays(startOfDay(t), 2), state.schedule, t);
   const bat = live ? batteryEstimate(live, settings) : null;
   const stale = !live || (t - (live.ts || 0)) / 1000 > settings.staleAfterSec;
-  const gridOn = live?.grid?.on ?? (lastEvent(state.events)?.on ?? null);
+  const gridOn = live?.grid?.on ?? (gridSince(state.events)?.on ?? null);
 
   renderHeader(live, stale, t);
   renderPanels();
@@ -79,10 +79,9 @@ function render() {
   renderSwitches(state.switches);
   renderBattery(bat, live);
   renderInverter(live, gridOn);
-  renderTimeline(outages, t);
+  renderTimeline({ outages, gridOn, sched, t });
   renderCharts(outages, t);
   renderStats(outageStats(outages, planned7, t));
-  renderLog(outages, planned7.list, t);
   renderFooter(t);
 }
 
@@ -117,15 +116,20 @@ function renderHero({ live, gridOn, outages, sched, bat, t }) {
     el.innerHTML = `<div class="hero__status">Очікую дані з Home Assistant…</div>`;
     return;
   }
-  const last = lastEvent(state.events);
+  const last = gridSince(state.events);
   const since = last && last.on === gridOn ? last.ts : null;
   let main = "", sub = "", verdict = "";
 
   if (gridOn) {
     main = since ? fmtDur(t - since) : "";
-    const n = sched.next;
+    const n = sched.next, cur = sched.current;
     sub = since ? `з ${hhmm(since)}${relDay(since, t) !== "сьогодні" ? " " + relDay(since, t) : ""}` : "";
-    if (n) {
+    if (cur) {
+      verdict = `<div class="hero__next">
+        <span class="tag ${cur.possible ? "tag--possible" : "tag--plan"}">${cur.possible ? "можливе" : "за графіком"}</span>
+        Зараз ${cur.possible ? "можливе" : "мало б бути"} відключення до <b>${dayTime(cur.e, t)}</b>
+        <span class="muted">· ще ${fmtDur(cur.e - t)}</span></div>`;
+    } else if (n) {
       verdict = `<div class="hero__next">
         <span class="tag ${n.possible ? "tag--possible" : "tag--plan"}">${n.possible ? "можливе" : "за графіком"}</span>
         Наступне відключення <b>${relDay(n.s, t) === "сьогодні" ? "" : relDay(n.s, t) + " "}${hhmm(n.s)}–${hhmm(n.e)}</b>
@@ -139,9 +143,7 @@ function renderHero({ live, gridOn, outages, sched, bat, t }) {
     main = since ? fmtDur(t - since) : "";
     sub = since ? `з ${hhmm(since)}${relDay(since, t) !== "сьогодні" ? " " + relDay(since, t) : ""}` : "";
     const cur = sched.current;
-    // Час увімкнення від ДТЕК: орієнтовне відновлення (аварійні) важливіше за кінець за графіком.
-    const d = state.dtek;
-    const dtekOn = d?.restore > t ? d.restore : d?.end > t ? d.end : null;
+    const dtekOn = dtekRestore(state.dtek, t);
     const onAt = dtekOn ?? cur?.e ?? null;
     let planLine;
     if (dtekOn) {
@@ -157,7 +159,7 @@ function renderHero({ live, gridOn, outages, sched, bat, t }) {
     if (bat?.state === "discharge" && bat.eta != null) {
       const enough = onAt ? bat.eta > onAt - t : null;
       batLine = `<div class="hero__bat ${enough === false ? "is-bad" : ""}">
-        Заряду вистачить на <b>~${fmtDur(bat.eta)}</b>
+        До ${settings.reserveSoc}% заряду вистачить на <b>~${fmtDur(bat.eta)}</b>
         <span class="muted">при ${nf(-bat.p)} Вт${enough === true ? " — з запасом до увімкнення" : enough === false ? " — може не вистачити до увімкнення" : ""}</span></div>`;
     }
     verdict = `<div class="hero__next">${planLine}</div>${batLine}`;
@@ -171,6 +173,11 @@ function renderHero({ live, gridOn, outages, sched, bat, t }) {
     ${addressAlert(state.dtek, t)}
     ${verdict}`;
 }
+
+// "05:30" сьогодні, "05:30 завтра" / "05:30 30.12" в інші дні — читається після «до» та «о»
+const dayTime = (ts, t) => `${hhmm(ts)}${relDay(ts, t) === "сьогодні" ? "" : " " + relDay(ts, t)}`;
+// Час увімкнення від ДТЕК: орієнтовне відновлення (аварійні) важливіше за кінець за графіком.
+const dtekRestore = (d, t) => (d?.restore > t ? d.restore : d?.end > t ? d.end : null);
 
 // Відключення за адресою від ДТЕК (аварійне/стабілізаційне/…) — окремо від графіка черги.
 const ADDRESS_KIND = { emergency: "аварійне", stabilization: "стабілізаційне", planned: "планові роботи", other: "за адресою" };
@@ -211,26 +218,22 @@ function flowDur(w) {
 
 const reduceMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// дві кульки по черзі (зсув на пів-періоду) — враження безперервного потоку.
-// #flow перемальовується повністю кожні 20с (і при кожному пакеті з HA) — звичайний
-// begin="0s" тоді щоразу смикав кульку на старт. Прив'язуємо фазу до реального часу
-// (Date.now()), щоб щойно створений <animateMotion> виглядав як продовження попереднього.
+// Дві кульки по черзі (зсув на пів-періоду) — враження безперервного потоку.
+// Кульки — це «крапки» самої лінії (stroke-dasharray з нульовим штрихом і круглими кінцями),
+// тож вони не можуть опинитись поза нею. Окремі <circle> з <animateMotion> до старту
+// анімації малювались у точці (0,0) — у кутку картки.
+// #flow перемальовується при кожному пакеті з HA, тому фаза прив'язана до реального часу.
 function flowBalls(path, color, dur) {
   if (reduceMotion()) return "";
-  const d = Number(dur); // dur приходить як рядок (toFixed) з flowEdge — рахувати лише числом
-  const now = Date.now() / 1000;
-  const ball = (offset) => {
-    const phase = (((now + offset) % d) + d) % d;
-    return `
-    <circle r="4" class="flow__ball" style="--flow-color:${color}">
-      <animateMotion dur="${d}s" begin="${(-phase).toFixed(3)}s" repeatCount="indefinite" path="${path}"/>
-    </circle>`;
-  };
-  return ball(0) + ball(d / 2);
+  const step = dur / 2; // відстань між кульками — пів лінії
+  const phase = (Date.now() / 1000) % step;
+  const style = `--flow-color:${color};animation-duration:${step}s;animation-delay:${(-phase).toFixed(3)}s`;
+  return `<path d="${path}" pathLength="100" class="flow__ball flow__ball--glow" style="${style}"/>
+    <path d="${path}" pathLength="100" class="flow__ball" style="${style}"/>`;
 }
 
 function flowEdge(path, { active, color, watts }) {
-  const dur = flowDur(watts).toFixed(2);
+  const dur = flowDur(watts);
   const style = active ? `--flow-color:${color}` : "";
   const balls = active ? flowBalls(path, color, dur) : "";
   return `<path d="${path}" class="flow__edge ${active ? "is-active" : ""}" style="${style}"/>${balls}`;
@@ -328,13 +331,15 @@ function renderFlow({ live, gridOn, bat }) {
 
   // окремого лічильника квартири може не бути; без світла вся квартира — на інверторі,
   // тож його навантаження і є споживанням дому
-  const apt = num(live?.apt?.p) ?? (gridOn ? null : num(live?.out?.p));
+  const apt = num(live?.apt?.p) ?? (gridOn ? null : loadWatts(live?.out?.p));
   const soc = bat?.soc;
   const charging = bat?.state === "charge" ? bat.p : null;
   const discharging = bat?.state === "discharge" ? -bat.p : null;
   const batActive = (charging != null && charging > 5) || (discharging != null && discharging > 5);
 
-  const homeOn = apt != null && apt > 5;
+  // При світлі АВР живить квартиру напряму з мережі — дім «живий», навіть якщо
+  // споживання не виміряне (немає лічильника квартири).
+  const homeOn = apt == null ? !!gridOn : apt > 5;
   const gridHomeOn = gridOn && homeOn;
   const batHomeOn = !gridOn && homeOn;
   const gridBatOn = charging != null && charging > 5;
@@ -346,19 +351,22 @@ function renderFlow({ live, gridOn, bat }) {
   const muted = "var(--text-muted)", white = "var(--text-primary)";
 
   const ariaBits = [
-    gridHomeOn && `мережа живить дім, ${nf(apt)} Вт`,
+    gridHomeOn && `мережа живить дім${apt == null ? "" : `, ${nf(apt)} Вт`}`,
     batHomeOn && `батарея живить дім, ${nf(apt)} Вт`,
     gridBatOn && `мережа заряджає батарею, ${nf(charging)} Вт`,
   ].filter(Boolean).join("; ") || "немає активних потоків";
 
   const batBelow = charging > 5 ? fmtW(charging) : discharging > 5 ? fmtW(discharging) : null;
 
+  // з мережі: заряд батареї + споживання дому (якщо воно відоме)
+  const fromGrid = (charging || 0) + (apt || 0);
+
   el.innerHTML = `
     <svg class="flow" viewBox="0 0 300 204" role="img" aria-label="Схема потоку енергії: ${esc(ariaBits)}">
-      ${flowEdge(FLOW.gridHome, { active: gridHomeOn, color: FLOW_COLOR.grid, watts: apt })}
+      ${flowEdge(FLOW.gridHome, { active: gridHomeOn, color: FLOW_COLOR.grid, watts: apt ?? 600 })}
       ${flowEdge(FLOW.batHome, { active: batHomeOn, color: FLOW_COLOR.bat, watts: apt })}
       ${flowEdge(FLOW.gridBat, { active: gridBatOn, color: FLOW_COLOR.grid, watts: charging })}
-      ${flowNodeLeft(FLOW.grid, { iconColor: gridIconColor, textColor: gridOn ? white : muted, icon: "grid", label: "Місто", labelPos: "above", above: gridOn ? fmtW(apt || 0) : "0 Вт" })}
+      ${flowNodeLeft(FLOW.grid, { iconColor: gridIconColor, textColor: gridOn ? white : muted, icon: "grid", label: "Місто", labelPos: "above", above: gridOn ? fmtW(fromGrid) : "0 Вт" })}
       ${flowNodeLeft(FLOW.bat, { iconColor: batIconColor, textColor: white, icon: "battery", label: "Батарея", labelPos: "below", above: soc == null ? "—" : nf(soc) + "%", below: batBelow })}
       ${flowNodeBelow(FLOW.home, { iconColor: homeIconColor, textColor: homeOn ? white : muted, icon: "home", label: "Дім", value: apt == null ? "—" : fmtW(apt) })}
     </svg>`;
@@ -538,7 +546,7 @@ function renderBattery(bat, live) {
   const lvl = socLevel(soc);
   const stateTxt = !bat ? "—" : bat.state === "charge" ? "Заряджається" : bat.state === "discharge" ? "Розряджається" : "Очікування";
   const pTxt = bat?.p == null ? "" : `${bat.p > 0 ? "+" : bat.p < 0 ? "−" : ""}${nf(Math.abs(bat.p))} Вт`;
-  const etaTxt = !bat?.eta ? "" : bat.state === "charge" ? `до 100% ~${fmtDur(bat.eta)}` : `до ${settings.reserveSoc}% ~${fmtDur(bat.eta)}`;
+  const etaTxt = bat?.eta == null ? "" : bat.state === "discharge" && soc <= settings.reserveSoc ? `нижче ${settings.reserveSoc}%` : bat.state === "charge" ? `до 100% ~${fmtDur(bat.eta)}` : `до ${settings.reserveSoc}% ~${fmtDur(bat.eta)}`;
   el.innerHTML = `
     <h2 class="card__title">Батарея</h2>
     <div class="bat">
@@ -562,7 +570,7 @@ function renderBattery(bat, live) {
     </dl>`;
 }
 
-const MODES = { line: "Мережа", grid: "Мережа", utility: "Мережа", battery: "Батарея", standby: "Очікування", fault: "Аварія", bypass: "Байпас", "power on": "Старт" };
+const MODES = { line: "Мережа", grid: "Мережа", utility: "Мережа", mains: "Мережа", battery: "Батарея", standby: "Очікування", fault: "Аварія", bypass: "Байпас", "power on": "Старт" };
 function modeLabel(m) {
   if (!m || m === "unknown" || m === "unavailable") return "—";
   const k = String(m).toLowerCase();
@@ -570,94 +578,133 @@ function modeLabel(m) {
   return m;
 }
 
+// Спідометр: дуга 240° від 0 до номіналу інвертора, кольорові зони й стрілка.
+const GAUGE = { cx: 120, cy: 112, r: 88, from: -120, sweep: 240 };
+function gaugePoint(frac, r) {
+  const a = ((GAUGE.from + frac * GAUGE.sweep) * Math.PI) / 180;
+  return [GAUGE.cx + r * Math.sin(a), GAUGE.cy - r * Math.cos(a)].map((v) => v.toFixed(1));
+}
+function gaugeArc(f0, f1) {
+  const large = (f1 - f0) * GAUGE.sweep > 180 ? 1 : 0;
+  return `M${gaugePoint(f0, GAUGE.r)} A${GAUGE.r},${GAUGE.r} 0 ${large} 1 ${gaugePoint(f1, GAUGE.r)}`;
+}
+function loadGauge(p) {
+  const max = settings.inverterW;
+  const frac = p == null ? null : Math.min(1, p / max);
+  const ticks = [];
+  for (let kw = 0; kw * 1000 <= max; kw++) {
+    const f = (kw * 1000) / max;
+    const [x1, y1] = gaugePoint(f, GAUGE.r - 11), [x2, y2] = gaugePoint(f, GAUGE.r - 17), [tx, ty] = gaugePoint(f, GAUGE.r - 28);
+    ticks.push(`<line class="gauge__tick" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/><text class="gauge__num" x="${tx}" y="${+ty + 4}">${kw}</text>`);
+  }
+  const [val, unit] = p == null ? ["—", ""] : p >= 1000 ? [nf(p / 1000, 1), "кВт"] : [nf(p), "Вт"];
+  return `<svg class="gauge" viewBox="0 0 240 190" role="meter" aria-label="Навантаження інвертора"
+      aria-valuemin="0" aria-valuemax="${max}" aria-valuenow="${Math.round(p ?? 0)}" aria-valuetext="${val} ${unit}">
+    <path class="gauge__zone gauge__zone--ok" d="${gaugeArc(0, 0.7)}"/>
+    <path class="gauge__zone gauge__zone--warn" d="${gaugeArc(0.71, 0.9)}"/>
+    <path class="gauge__zone gauge__zone--crit" d="${gaugeArc(0.91, 1)}"/>
+    ${ticks.join("")}
+    ${frac == null ? "" : `<path class="gauge__needle" d="M${GAUGE.cx - 4},${GAUGE.cy} L${GAUGE.cx},${GAUGE.cy - GAUGE.r + 38} L${GAUGE.cx + 4},${GAUGE.cy} Z" transform="rotate(${(GAUGE.from + frac * GAUGE.sweep).toFixed(1)} ${GAUGE.cx} ${GAUGE.cy})"/>`}
+    <circle class="gauge__hub" cx="${GAUGE.cx}" cy="${GAUGE.cy}" r="7"/>
+    <text class="gauge__val" x="${GAUGE.cx}" y="168">${val}<tspan class="gauge__unit"> ${unit}</tspan></text>
+    <text class="gauge__sub" x="${GAUGE.cx}" y="185">${p == null ? "немає даних" : `${nf((p / max) * 100)}% від ${nf(max / 1000, 1)} кВт`}</text>
+  </svg>`;
+}
+
 function renderInverter(live, gridOn) {
   const el = $("#inverter");
-  const p = num(live?.out?.p);
-  const pct = num(live?.out?.pct) ?? (p != null ? (p / settings.inverterW) * 100 : null);
-  const lvl = pct == null ? "ok" : pct > 90 ? "crit" : pct > 70 ? "warn" : "ok";
+  const p = loadWatts(live?.out?.p);
   const fault = live?.inv?.fault;
   const hasFault = fault && !["0", "none", "unknown", "unavailable", "No fault", "Normal", ""].includes(String(fault));
   el.innerHTML = `
-    <h2 class="card__title">Інвертор <span class="muted">· ${esc(modeLabel(live?.inv?.mode))}</span></h2>
-    <div class="load">
-      <div class="load__val">${nf(p)}<span class="unit"> Вт</span></div>
-      <div class="muted small">навантаження ${pct == null ? "" : "· " + nf(pct) + "% від " + nf(settings.inverterW / 1000, 1) + " кВт"}</div>
-      <div class="meter meter--${lvl}" role="meter" aria-valuenow="${pct ?? 0}" aria-valuemin="0" aria-valuemax="100"><span style="width:${Math.min(100, pct ?? 0)}%"></span></div>
-      ${gridOn ? `<div class="muted small">Квартира живиться напряму з мережі.</div>` : ""}
-    </div>
+    <h2 class="card__title">Навантаження інвертора <span class="muted">· ${esc(modeLabel(live?.inv?.mode))}</span></h2>
+    ${loadGauge(p)}
+    ${gridOn && p != null && p < 50 ? `<div class="muted small gauge__note">Світло є, квартира живиться напряму з мережі, тому інвертор без навантаження.</div>` : ""}
     <dl class="kv kv--2">
       <div><dt>Вихід</dt><dd>${nf(num(live?.out?.v))} В · ${nf(num(live?.out?.hz), 1)} Гц</dd></div>
-      <div><dt>Повна потужн.</dt><dd>${nf(num(live?.out?.va))} ВА</dd></div>
+      <div><dt>Повна потужн.</dt><dd>${nf(loadWatts(live?.out?.va))} ВА</dd></div>
       <div><dt>Мережа</dt><dd>${nf(num(live?.grid?.v))} В · ${nf(num(live?.grid?.hz), 1)} Гц</dd></div>
       <div><dt>Темп. інвертора</dt><dd>${nf(num(live?.inv?.t))}°</dd></div>
     </dl>
     ${hasFault ? `<div class="tag tag--crit">Помилка: ${esc(fault)}</div>` : ""}`;
 }
 
-// ---------- timeline: plan vs fact for a day ----------
-function renderTimeline(outages, t) {
+// ---------- відключення: до якої години буде світло ----------
+// Головна відповідь одним рядком: до котрої світло / о котрій увімкнуть.
+function lightOutlook({ gridOn, sched, t }) {
+  const { current: cur, next } = sched;
+  const nextTxt = (n) => `${n.possible ? "можливе відключення" : "відключення"} ${hhmm(n.s)}–${hhmm(n.e)} (${fmtDur(n.e - n.s)})`;
+  if (!state.schedule?.latest) return { cls: "", big: "Графік ще не надходив", sub: "" };
+  if (gridOn === false) {
+    const onAt = dtekRestore(state.dtek, t) ?? cur?.e ?? null;
+    if (!onAt) return { cls: "off", big: "Світла немає", sub: "За графіком світло зараз має бути, часу увімкнення немає." };
+    const after = sched.events.find((x) => x.s > onAt);
+    return {
+      cls: "off", big: `Увімкнуть о ${dayTime(onAt, t)}`,
+      sub: `Ще ${fmtDur(onAt - t)}.${after ? ` Потім світло до ${dayTime(after.s, t)}.` : ""}`,
+    };
+  }
+  if (cur) {
+    const after = next ? `Після ${dayTime(cur.e, t)} світло до ${dayTime(next.s, t)}.` : `Після ${dayTime(cur.e, t)} відключень у графіку поки немає.`;
+    return {
+      cls: "risk", big: `До ${dayTime(cur.e, t)} можуть вимкнути`,
+      sub: `${gridOn ? "Світло є, хоча за графіком" : "За графіком"} зараз ${cur.possible ? "можливе " : ""}відключення. ${after}`,
+    };
+  }
+  if (next) return { cls: "on", big: `Світло до ${dayTime(next.s, t)}`, sub: `Ще ${fmtDur(next.s - t)}. Далі ${nextTxt(next)}.` };
+  return { cls: "on", big: "Відключень не заплановано", sub: "У графіку найближчим часом нічого немає." };
+}
+
+const SEG_LABEL = { on: "Світло", off: "Без світла", possible: "Можливе відключення" };
+
+function renderTimeline({ outages, gridOn, sched, t }) {
   const el = $("#timeline");
   const d0 = addDays(startOfDay(t), ui.day);
   const d1 = addDays(d0, 1);
   const plan = plannedForDay(d0, state.schedule, t);
-  const fact = clip(outages, d0, d1);
-  const pos = (x) => ((x - d0) / DAY) * 100;
-  const bar = (it, cls, label) =>
-    `<button class="tl__bar ${cls}" style="left:${pos(it.s)}%;width:${Math.max(0.6, pos(it.e) - pos(it.s))}%"
-      data-detail="${esc(label)}" aria-label="${esc(label)}"></button>`;
-  const planBars = plan.list.map((p) =>
-    bar(p, p.possible ? "tl__bar--possible" : "tl__bar--plan", `${p.possible ? "Можливе" : "План"}: ${hhmm(p.s)}–${p.e >= d1 ? "24:00" : hhmm(p.e)} · ${fmtDur(p.e - p.s)}`)).join("");
-  const factBars = fact.map((o) => bar(o, "tl__bar--fact", `Факт: ${hhmm(o.s)}–${o.ongoing && o.e >= t ? "зараз" : o.e >= d1 ? "24:00" : hhmm(o.e)} · ${fmtDur(o.e - o.s)}`)).join("");
-  const nowMark = ui.day === 0 ? `<div class="tl__now" style="left:${pos(t)}%"><span>${hhmm(t)}</span></div>` : "";
-  const ticks = [0, 3, 6, 9, 12, 15, 18, 21, 24].map((h) =>
-    `<span style="left:${(h / 24) * 100}%">${h % 6 === 0 ? pad2(h) : ""}</span>`).join("");
-  const grid = [3, 6, 9, 12, 15, 18, 21].map((h) => `<i style="left:${(h / 24) * 100}%"></i>`).join("");
-
-  const planTotal = plan.list.reduce((a, x) => a + x.e - x.s, 0);
-  const factTotal = fact.reduce((a, x) => a + x.e - x.s, 0);
+  const segs = planSegments(d0, state.schedule, t);
+  const hasOutage = plan.list.length > 0;
+  const pos = (x) => ((Math.min(Math.max(x, d0), d1) - d0) / (d1 - d0)) * 100;
+  const bar = (it) => `<span class="tl__bar tl__bar--${it.kind}" style="left:${pos(it.s)}%;width:${pos(it.e) - pos(it.s)}%"></span>`;
+  // «Насправді» починаємо з першої відомої події, щоб не малювати світло там, де даних немає
+  const first = state.events.reduce((m, x) => Math.min(m, x.ts), Infinity);
+  const factEnd = Math.min(d1, t);
+  const factBars = Math.max(d0, first) < factEnd
+    ? bar({ kind: "on", s: Math.max(d0, first), e: factEnd }) + clip(outages, d0, factEnd).map((o) => bar({ ...o, kind: "off" })).join("") : "";
+  const nowMark = ui.day === 0 ? `<div class="tl__now" style="left:${pos(t)}%"></div>` : "";
+  const ticks = [0, 6, 12, 18, 24].map((h) => `<span style="left:${(h / 24) * 100}%">${pad2(h)}:00</span>`).join("");
   const tabs = [[-1, "Вчора"], [0, "Сьогодні"], [1, "Завтра"]]
     .map(([v, l]) => `<button role="tab" aria-selected="${ui.day === v}" data-day="${v}">${l}</button>`).join("");
 
-  // rows of the day list — план і позапланові разом, за часом початку
-  const rows = [];
-  for (const p of plan.list) {
-    const matches = fact.filter((o) => Math.min(o.e, p.e) - Math.max(o.s, p.s) > 0);
-    const status = p.e <= t ? (matches.length ? "відбулось" : "не вимикали") : p.s <= t ? "зараз" : "очікується";
-    let factTxt = "";
-    if (matches.length) {
-      const m = matches[0];
-      const ds = Math.round((m.s - p.s) / MIN);
-      factTxt = `факт ${hhmm(m.s)}–${m.ongoing ? "…" : hhmm(m.e)} <span class="muted">(${ds >= 0 ? "+" : "−"}${Math.abs(ds)} хв)</span>`;
-    }
-    rows.push({ s: p.s, html: `<li><span class="sw sw--${p.possible ? "possible" : "plan"}"></span>
-      <b>${hhmm(p.s)}–${p.e >= d1 ? "24:00" : hhmm(p.e)}</b>
-      <span class="muted">${p.possible ? "можливе" : "план"} · ${status}</span>
-      ${factTxt ? `<div class="li__sub">${factTxt}</div>` : ""}</li>` });
-  }
-  for (const o of fact) {
-    if (plan.list.some((p) => Math.min(o.e, p.e) - Math.max(o.s, p.s) > 0)) continue;
-    rows.push({ s: o.s, html: `<li><span class="sw sw--fact"></span><b>${hhmm(o.s)}–${o.ongoing ? "зараз" : hhmm(o.e)}</b>
-      <span><span class="tag tag--unplanned">позапланове</span> <span class="muted">${fmtDur(o.e - o.s)}</span></span></li>` });
-  }
+  // Періоди показуємо цілими: якщо світло буде до завтрашнього ранку, пишемо справжній кінець
+  const row = (g) => {
+    const from = g.openStart || g.s < d0 ? null : hhmm(g.s);
+    const to = g.openEnd ? null : g.e > d1 ? dayTime(g.e, t) : g.e === d1 ? "24:00" : hhmm(g.e);
+    const time = from && to ? `${from} – ${to}` : from ? `з ${from}` : to ? `до ${to}` : "увесь день";
+    const isNow = g.s <= t && t < g.e;
+    const note = isNow ? "зараз" : g.openStart || g.openEnd ? "" : fmtDur(g.e - g.s);
+    return `<li class="period period--${g.kind} ${isNow ? "is-now" : g.e <= t ? "is-past" : ""}">
+      <b class="period__time">${time}</b><span class="period__kind">${SEG_LABEL[g.kind]}</span><span class="period__note">${note}</span></li>`;
+  };
+  const empty = !plan.hasData ? "Немає даних графіка за цей день."
+    : ui.day === 1 ? "На завтра відключень у графіку немає. Можливо, його ще не опублікували."
+    : ui.day === 0 ? "На сьогодні відключень у графіку немає." : "Учора відключень у графіку не було.";
+  const o = lightOutlook({ gridOn, sched, t });
 
   el.innerHTML = `
-    <div class="card__head">
-      <h2 class="card__title">Відключення</h2>
-      <div class="seg" role="tablist">${tabs}</div>
+    <h2 class="card__title">Коли буде світло</h2>
+    <div class="outlook ${o.cls ? `outlook--${o.cls}` : ""}">
+      <div class="outlook__big">${o.big}</div>
+      ${o.sub ? `<div class="outlook__sub">${o.sub}</div>` : ""}
     </div>
+    <div class="seg seg--wide" role="tablist">${tabs}</div>
     <div class="tl">
-      <div class="tl__row"><div class="tl__label">План</div><div class="tl__track">${grid}${planBars}${nowMark}</div></div>
-      <div class="tl__row"><div class="tl__label">Факт</div><div class="tl__track">${grid}${ui.day <= 0 ? factBars : ""}${nowMark}</div></div>
-      <div class="tl__axis"><div class="tl__label"></div><div class="tl__ticks">${ticks}</div></div>
+      ${hasOutage ? `<div class="tl__label">За графіком</div><div class="tl__track">${segs.map(bar).join("")}${nowMark}</div>` : ""}
+      ${factBars ? `<div class="tl__label">Насправді</div><div class="tl__track tl__track--fact">${factBars}${nowMark}</div>` : ""}
+      ${hasOutage || factBars ? `<div class="tl__ticks">${ticks}</div>` : ""}
     </div>
-    <div class="tl__detail muted small" id="tl-detail">${plan.hasData ? "Торкнись смуги, щоб побачити час" : "Немає даних графіка за цей день"}</div>
-    <div class="legend">
-      <span><i class="sw sw--plan"></i>План ${planTotal ? fmtHours(planTotal) : ""}</span>
-      <span><i class="sw sw--possible"></i>Можливе</span>
-      ${ui.day <= 0 ? `<span><i class="sw sw--fact"></i>Факт ${factTotal ? fmtHours(factTotal) : ""}</span>` : ""}
-    </div>
-    ${rows.length ? `<ul class="daylist">${rows.sort((a, b) => a.s - b.s).map((r) => r.html).join("")}</ul>` : ""}
-    ${state.schedule?.latest?.updated ? `<div class="muted small">Графік оновлено ${relDay(state.schedule.latest.updated, t)} о ${hhmm(state.schedule.latest.updated)} · ${esc(state.schedule.latest.source || "")}</div>` : ""}`;
+    ${hasOutage ? `<ul class="periods">${segs.map(row).join("")}</ul>` : `<div class="muted tl__empty">${empty}</div>`}
+    ${state.schedule?.latest?.updated ? `<div class="muted small">Графік оновлено ${relDay(state.schedule.latest.updated, t)} о ${hhmm(state.schedule.latest.updated)}</div>` : ""}`;
 }
 const pad2 = (h) => String(h).padStart(2, "0");
 
@@ -670,7 +717,8 @@ function renderCharts(outages, t) {
   $("#charts").innerHTML = `
     <h2 class="card__title">Останні ${settings.historyHours} год</h2>
     ${chartBlock("soc", "Заряд батареї, %", data, "soc", { min: 0, max: 100, color: "var(--series-1)", fmt: (v) => nf(v) + "%", from, to: t, off, ticks: [0, 50, 100] })}
-    ${chartBlock("load", "Навантаження інвертора, Вт", data, "load", { min: 0, color: "var(--series-2)", fmt: (v) => nf(v) + " Вт", from, to: t, off })}
+    ${chartBlock("load", "Споживання квартири від батареї, Вт", data, "load", { min: 0, minTop: 500, color: "var(--series-2)", fmt: (v) => nf(v) + " Вт", from, to: t, off })}
+    <div class="muted small">Поки світло є, тут 0: квартира живиться напряму з мережі.</div>
     <div class="legend"><span><i class="sw sw--offband"></i>Без світла</span></div>`;
   bindChart("soc");
   bindChart("load");
@@ -687,23 +735,23 @@ function chartBlock(id, title, data, key, o) {
   const W = Math.max(280, Math.round(($("#charts")?.clientWidth || 340) - 32));
   const H = 120, padL = 36, padR = 8, padT = 8, padB = 20;
   const vals = data.map((d) => d[key]).filter((v) => v != null);
-  const max = o.max ?? niceMax(Math.max(...vals, 0) * 1.1);
+  const max = o.max ?? niceMax(Math.max(Math.max(...vals, 0) * 1.1, o.minTop ?? 0));
   const min = o.min ?? 0;
   const x = (tt) => padL + ((tt - o.from) / (o.to - o.from)) * (W - padL - padR);
   const y = (v) => padT + (1 - (v - min) / (max - min)) * (H - padT - padB);
   const ticks = o.ticks || [0, max / 2, max];
-  let path = "", area = "", started = false, prevT = null;
+  // розрив у даних понад 15 хв → окремий відрізок: ні лінія, ні заливка не вигадують значень
   const gap = 15 * MIN;
-  for (const d of data) {
-    if (d[key] == null) { started = false; continue; }
-    const cmd = !started || (prevT && d.t - prevT > gap) ? "M" : "L";
-    path += `${cmd}${x(d.t).toFixed(1)},${y(d[key]).toFixed(1)}`;
-    started = true; prevT = d.t;
-  }
   const valid = data.filter((d) => d[key] != null);
-  if (valid.length > 1) {
-    area = `M${x(valid[0].t).toFixed(1)},${y(min)}` + valid.map((d) => `L${x(d.t).toFixed(1)},${y(d[key]).toFixed(1)}`).join("") + `L${x(valid.at(-1).t).toFixed(1)},${y(min)}Z`;
+  const runs = [];
+  for (const d of valid) {
+    const run = runs.at(-1);
+    if (run && d.t - run.at(-1).t <= gap) run.push(d);
+    else runs.push([d]);
   }
+  const pts = (run) => run.map((d) => `${x(d.t).toFixed(1)},${y(d[key]).toFixed(1)}`).join("L");
+  const path = runs.map((run) => `M${pts(run)}`).join("");
+  const area = runs.map((run) => `M${x(run[0].t).toFixed(1)},${y(min)}L${pts(run)}L${x(run.at(-1).t).toFixed(1)},${y(min)}Z`).join("");
   const bands = o.off.map((b) => `<rect class="offband" x="${x(b.s)}" y="${padT}" width="${Math.max(1, x(b.e) - x(b.s))}" height="${H - padT - padB}"/>`).join("");
   const xt = [];
   for (let h = Math.ceil(o.from / (6 * HOUR)) * 6 * HOUR; h <= o.to; h += 6 * HOUR) xt.push(h);
@@ -772,74 +820,6 @@ function renderStats(s) {
     </div>`;
 }
 
-// ---------- log ----------
-const LOG_PAGE_SIZE = 5;
-
-function pluralOutage(n) {
-  const n10 = n % 10, n100 = n % 100;
-  if (n100 >= 11 && n100 <= 14) return "відключень";
-  if (n10 === 1) return "відключення";
-  if (n10 >= 2 && n10 <= 4) return "відключення";
-  return "відключень";
-}
-
-// Групує відключення за календарним днем — один запис у журналі на день,
-// з переліком окремих проміжків усередині.
-function groupOutagesByDay(outages) {
-  const byDay = new Map();
-  for (const o of outages) {
-    const k = dayKey(o.s);
-    if (!byDay.has(k)) byDay.set(k, []);
-    byDay.get(k).push(o);
-  }
-  return [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1)); // новіші дні зверху
-}
-
-function renderLog(outages, planned, t) {
-  const days = groupOutagesByDay(outages);
-  const totalPages = Math.max(1, Math.ceil(days.length / LOG_PAGE_SIZE));
-  ui.logPage = Math.min(Math.max(0, ui.logPage), totalPages - 1);
-  const page = days.slice(ui.logPage * LOG_PAGE_SIZE, ui.logPage * LOG_PAGE_SIZE + LOG_PAGE_SIZE);
-
-  const dayRow = ([key, list]) => {
-    const sorted = [...list].sort((a, b) => a.s - b.s); // у межах дня — за годинами
-    const totalMs = sorted.reduce((a, o) => a + (Math.min(o.e, t) - o.s), 0);
-    const items = sorted.map((o) => {
-      const c = classifyOutage(o, planned);
-      const dev = c.planned
-        ? [c.startDelta != null ? `почали ${fmtDelta(c.startDelta)}` : "", c.endDelta != null ? `дали ${fmtDelta(c.endDelta)}` : ""].filter(Boolean).join(", ")
-        : "";
-      return `<div class="log__item">
-        <b>${hhmm(o.s)} → ${o.ongoing ? "зараз" : hhmm(o.e)}</b>
-        <span class="log__dur">${fmtDur(o.e - o.s)}</span>
-        <span class="tag ${c.planned ? "tag--plan" : "tag--unplanned"}">${c.planned ? "за графіком" : "позапланове"}</span>
-        ${dev ? `<span class="muted small">${dev}</span>` : ""}
-      </div>`;
-    }).join("");
-    return `<li>
-      <div class="log__main"><span class="log__day">${relDay(sorted[0].s, t)}</span>
-        <span class="muted small">${list.length} ${pluralOutage(list.length)} · ${fmtDur(totalMs)}</span></div>
-      <div class="log__items">${items}</div>
-    </li>`;
-  };
-
-  const pager = totalPages > 1 ? `
-    <div class="log__pager">
-      <button class="btn btn--sm" data-log-page="prev" ${ui.logPage === 0 ? "disabled" : ""}>← Новіші</button>
-      <span class="muted small">${ui.logPage + 1} / ${totalPages}</span>
-      <button class="btn btn--sm" data-log-page="next" ${ui.logPage >= totalPages - 1 ? "disabled" : ""}>Старіші →</button>
-    </div>` : "";
-
-  $("#log").innerHTML = `
-    <h2 class="card__title">Журнал відключень</h2>
-    ${days.length ? `<ul class="log">${page.map(dayRow).join("")}</ul>${pager}` : `<div class="muted">Ще не зафіксовано жодного відключення.</div>`}`;
-}
-function fmtDelta(ms) {
-  const m = Math.round(ms / MIN);
-  if (Math.abs(m) < 3) return "вчасно";
-  return m > 0 ? `на ${fmtDur(ms)} пізніше` : `на ${fmtDur(-ms)} раніше`;
-}
-
 function renderFooter(t) {
   $("#footer-time").textContent = `Оновлено ${hhmm(t)}`;
 }
@@ -850,8 +830,6 @@ document.addEventListener("click", (e) => {
   if (panelTab) { ui.panel = panelTab.dataset.panel; render(); return; }
   const tab = e.target.closest("[data-day]");
   if (tab) { ui.day = +tab.dataset.day; render(); return; }
-  const logPage = e.target.closest("[data-log-page]");
-  if (logPage) { ui.logPage += logPage.dataset.logPage === "next" ? 1 : -1; render(); return; }
   const climateInc = e.target.closest("[data-climate-inc]");
   if (climateInc) { adjustClimate(climateInc.dataset.climateInc, 0.5); return; }
   const climateDec = e.target.closest("[data-climate-dec]");
@@ -860,8 +838,6 @@ document.addEventListener("click", (e) => {
   if (climateToggle) { toggleClimate(climateToggle.dataset.climateToggle, climateToggle.dataset.on !== "true"); return; }
   const swTile = e.target.closest("[data-switch-toggle]");
   if (swTile) { sendSwitch(swTile.dataset.switchToggle, swTile.dataset.on !== "true"); return; }
-  const bar = e.target.closest(".tl__bar");
-  if (bar) { $("#tl-detail").textContent = bar.dataset.detail; return; }
   if (e.target.closest("#btn-google")) api?.signInGoogle().catch((er) => toast(er.message));
   if (e.target.closest("[data-signout]")) api?.signOut();
   // у встановленому застосунку (iPhone) немає кнопки оновлення браузера
