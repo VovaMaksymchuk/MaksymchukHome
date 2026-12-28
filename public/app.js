@@ -175,7 +175,9 @@ function renderHero({ live, gridOn, outages, sched, bat, t }) {
 }
 
 // "05:30" сьогодні, "05:30 завтра" / "05:30 30.12" в інші дні — читається після «до» та «о»
-const dayTime = (ts, t) => `${hhmm(ts)}${relDay(ts, t) === "сьогодні" ? "" : " " + relDay(ts, t)}`;
+// Найближча північ — «24:00», бо «00:00 завтра» легко сплутати з наступною ніччю.
+const dayTime = (ts, t) => ts === addDays(startOfDay(t), 1) ? "24:00"
+  : `${hhmm(ts)}${relDay(ts, t) === "сьогодні" ? "" : " " + relDay(ts, t)}`;
 // Час увімкнення від ДТЕК: орієнтовне відновлення (аварійні) важливіше за кінець за графіком.
 const dtekRestore = (d, t) => (d?.restore > t ? d.restore : d?.end > t ? d.end : null);
 
@@ -717,8 +719,8 @@ function renderCharts(outages, t) {
   $("#charts").innerHTML = `
     <h2 class="card__title">Останні ${settings.historyHours} год</h2>
     ${chartBlock("soc", "Заряд батареї, %", data, "soc", { min: 0, max: 100, color: "var(--series-1)", fmt: (v) => nf(v) + "%", from, to: t, off, ticks: [0, 50, 100] })}
-    ${chartBlock("load", "Споживання квартири від батареї, Вт", data, "load", { min: 0, minTop: 500, color: "var(--series-2)", fmt: (v) => nf(v) + " Вт", from, to: t, off })}
-    <div class="muted small">Поки світло є, тут 0: квартира живиться напряму з мережі.</div>
+    ${chartBlock("load", "Навантаження інвертора, Вт", data, "load", { min: 0, minTop: 500, color: "var(--series-2)", fmt: (v) => nf(v) + " Вт", from, to: t, off })}
+    <div class="muted small">Поки світло є, навантаження 0: квартира живиться напряму з мережі.</div>
     <div class="legend"><span><i class="sw sw--offband"></i>Без світла</span></div>`;
   bindChart("soc");
   bindChart("load");
