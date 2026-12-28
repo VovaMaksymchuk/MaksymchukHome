@@ -13,7 +13,7 @@ export const firebaseConfig = {
 export const settings = {
   title: "Квартира",
   batteryKWh: 5.12,      // Growatt Hope 5.0L-B1, 51.2 В · 5.12 кВт·год
-  reserveSoc: 20,        // % — нижче цього інвертор вимикає вихід (cut-off)
+  reserveSoc: 10,        // % — до цього рівня рахуємо, на скільки вистачить батареї
   inverterW: 6200,       // номінал інвертора, Вт
   staleAfterSec: 120,    // дані старші за це — вважаємо HA офлайн
   historyHours: 24,      // скільки годин показувати на графіках

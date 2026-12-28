@@ -108,10 +108,15 @@ export function outagesFromEvents(events, now) {
   return out;
 }
 
-export function lastEvent(events) {
-  let best = null;
-  for (const x of events) if (!best || x.ts > best.ts) best = x;
-  return best;
+// Поточний стан мережі та коли він НАСПРАВДІ почався: {on, ts}.
+// Після перезапуску HA чи втрати зв'язку з інвертором у базу пишеться повторна подія з тим
+// самим станом — її не можна вважати новим увімкненням.
+export function gridSince(events) {
+  const ev = [...events].filter((x) => x && isFinite(x.ts)).sort((a, b) => a.ts - b.ts);
+  let i = ev.length - 1;
+  if (i < 0) return null;
+  while (i > 0 && ev[i - 1].on === ev[i].on) i--;
+  return { on: ev[i].on, ts: ev[i].ts };
 }
 
 // ---------- schedule ----------
@@ -153,6 +158,28 @@ export function plannedRange(a, b, schedule, now) {
     out.push(...p.list);
   }
   return { list: mergeIntervals(clip(out, a, b)), hasData: hasAny };
+}
+
+// Періоди «світло / без світла / можливе» за графіком, що перетинають день dayStart.
+// Періоди цілі, не обрізані по півночі. openStart/openEnd — межа лежить за краєм
+// відомого графіка, тож справжній час невідомий.
+export function planSegments(dayStart, schedule, now) {
+  const a = addDays(dayStart, -1), b = addDays(dayStart, 3);
+  const list = [];
+  for (let d = a; d < b; d = addDays(d, 1)) list.push(...plannedForDay(d, schedule, now).list);
+  const cuts = [...new Set([a, b, ...list.flatMap((x) => [x.s, x.e])])].sort((x, y) => x - y);
+  const out = [];
+  for (let i = 0; i < cuts.length - 1; i++) {
+    const s = cuts[i], e = cuts[i + 1];
+    const hit = list.filter((x) => x.s <= s && x.e >= e);
+    const kind = !hit.length ? "on" : hit.some((x) => !x.possible) ? "off" : "possible";
+    const last = out.at(-1);
+    if (last?.kind === kind) last.e = e;
+    else out.push({ kind, s, e });
+  }
+  out[0].openStart = true;
+  out.at(-1).openEnd = true;
+  return out.filter((x) => x.e > dayStart && x.s < addDays(dayStart, 1));
 }
 
 export function scheduleNow(schedule, now) {
@@ -218,13 +245,21 @@ export function num(v) {
   return isFinite(n) ? n : null;
 }
 
+// Навантаження інвертора, Вт. Близько нуля він віддає −4 як беззнакове 16-бітне 65532;
+// від'ємного навантаження не буває, тож показуємо 0.
+export function loadWatts(v) {
+  const n = num(v);
+  if (n == null) return null;
+  return Math.max(0, n > 32767 && n <= 65535 ? n - 65536 : n);
+}
+
 // ---------- history ----------
 // raw: { 'YYYY-MM-DD': { '<sec>': {soc, load, bp, g} } } → sorted [{t, soc, load, bp, g}]
 export function flattenHistory(raw) {
   const out = [];
   for (const day of Object.values(raw || {}))
     for (const [sec, v] of Object.entries(day || {}))
-      out.push({ t: +sec * 1000, soc: num(v.soc), load: num(v.load), bp: num(v.bp), g: num(v.g) });
+      out.push({ t: +sec * 1000, soc: num(v.soc), load: loadWatts(v.load), bp: num(v.bp), g: num(v.g) });
   return out.sort((a, b) => a.t - b.t);
 }
 
