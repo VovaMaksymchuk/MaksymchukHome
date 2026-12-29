@@ -2,10 +2,14 @@
 #  Автоматичне перепідключення інвертора (EyeBond Local) і Tuya
 #  Файл: /config/packages/auto_reconnect.yaml
 #
-#  Після стрибка світла чи Wi-Fi інтеграція може не відновити зв'язок сама.
+#  Навіщо: коли зникає світло, Raspberry Pi перезавантажується й стартує
+#  раніше, ніж з'являється мережа. EyeBond Local не може відкрити порт 8899
+#  («could not bind»), Tuya — увійти («could not authenticate»), і сам HA
+#  повторної спроби вже не робить.
+#
 #  Якщо ВСІ контрольні сутності інтеграції недоступні понад 3 хв, HA
-#  перезавантажує лише цю інтеграцію (не весь HA) і повторює спробу кожні
-#  10 хв, доки зв'язок не повернеться.
+#  перезавантажує лише цю інтеграцію (не весь HA) і повторює спробу
+#  приблизно кожні 6 хв, доки зв'язок не повернеться.
 #
 #  Не допоможе, якщо не працює сам Wi-Fi або пристрій без живлення.
 #  Спроби видно в Settings → Automations → «Зв'язок: …» → Traces.
@@ -33,7 +37,7 @@ automation:
         to: ["unavailable", "unknown"]
         for: "00:03:05"
       - trigger: time_pattern
-        minutes: "/10"
+        minutes: "/2"   # після старту HA сутності вже недоступні, тож потрібен таймер
     conditions: &offline
       - condition: template
         value_template: >-
@@ -72,6 +76,6 @@ automation:
         to: ["unavailable", "unknown"]
         for: "00:03:05"
       - trigger: time_pattern
-        minutes: "/10"
+        minutes: "/2"   # після старту HA сутності вже недоступні, тож потрібен таймер
     conditions: *offline
     actions: *reload
