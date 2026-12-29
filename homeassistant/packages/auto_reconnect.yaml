@@ -1,0 +1,81 @@
+# =====================================================================
+#  Автоматичне перепідключення інвертора (EyeBond Local) і Tuya
+#  Файл: /config/packages/auto_reconnect.yaml
+#
+#  Навіщо: коли зникає світло, Raspberry Pi перезавантажується й стартує
+#  раніше, ніж з'являється мережа. EyeBond Local не може відкрити порт 8899
+#  («could not bind»), Tuya — увійти («could not authenticate»), і сам HA
+#  повторної спроби вже не робить.
+#
+#  Якщо ВСІ контрольні сутності інтеграції недоступні понад 3 хв, HA
+#  перезавантажує лише цю інтеграцію (не весь HA) і повторює спробу
+#  приблизно кожні 6 хв, доки зв'язок не повернеться.
+#
+#  Не допоможе, якщо не працює сам Wi-Fi або пристрій без живлення.
+#  Спроби видно в Settings → Automations → «Зв'язок: …» → Traces.
+#
+#  ⚙️ entity_id уже підставлені під цю квартиру. Список у variables і в
+#  trigger однаковий — міняй в обох місцях.
+# =====================================================================
+
+automation:
+  - id: auto_reconnect_inverter
+    alias: "Зв'язок: перепідключити інвертор"
+    mode: single
+    max_exceeded: silent
+    variables:
+      probes:
+        - sensor.koridor_anenji_6200_grid_voltage
+        - sensor.koridor_anenji_6200_battery_voltage
+        - sensor.koridor_anenji_6200_operating_mode
+    triggers:
+      - trigger: state
+        entity_id:
+          - sensor.koridor_anenji_6200_grid_voltage
+          - sensor.koridor_anenji_6200_battery_voltage
+          - sensor.koridor_anenji_6200_operating_mode
+        to: ["unavailable", "unknown"]
+        for: "00:03:05"
+      - trigger: time_pattern
+        minutes: "/2"   # після старту HA сутності вже недоступні, тож потрібен таймер
+    conditions: &offline
+      - condition: template
+        value_template: >-
+          {% set s = expand(probes) %}
+          {{ s | count > 0
+             and s | rejectattr('state', 'in', ['unavailable', 'unknown']) | list | count == 0
+             and (s | map(attribute='last_changed') | max) < now() - timedelta(minutes=3)
+             and config_entry_id(probes[0]) is not none }}
+      # сутності зникають майже одночасно — не перезавантажувати кілька разів поспіль
+      - condition: template
+        value_template: >-
+          {{ as_timestamp(now()) - as_timestamp(this.attributes.last_triggered, 0) > 300 }}
+    actions: &reload
+      - action: homeassistant.reload_config_entry
+        continue_on_error: true
+        data:
+          entry_id: "{{ config_entry_id(probes[0]) }}"
+
+  - id: auto_reconnect_tuya
+    alias: "Зв'язок: перепідключити Tuya"
+    mode: single
+    max_exceeded: silent
+    variables:
+      probes:
+        - climate.opalennia
+        - climate.tepla_pidloga
+        - switch.svitlo_vitalnia_switch_1
+        - switch.koridor_vimikach_switch_2
+    triggers:
+      - trigger: state
+        entity_id:
+          - climate.opalennia
+          - climate.tepla_pidloga
+          - switch.svitlo_vitalnia_switch_1
+          - switch.koridor_vimikach_switch_2
+        to: ["unavailable", "unknown"]
+        for: "00:03:05"
+      - trigger: time_pattern
+        minutes: "/2"   # після старту HA сутності вже недоступні, тож потрібен таймер
+    conditions: *offline
+    actions: *reload
