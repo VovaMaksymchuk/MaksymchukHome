@@ -189,6 +189,18 @@ export function scheduleNow(schedule, now) {
   return { current, next, events: ev };
 }
 
+// Коли увімкнуть світло: {at, approx} або null.
+// ДТЕК дає орієнтовне відновлення (аварійні роботи) або кінець відключення. Якщо цей час
+// припадає на відключення за графіком, світла не буде до кінця відключення за графіком.
+// «Можливе» відключення час не відсуває.
+export function restoreTime(dtek, sched, now) {
+  const repair = dtek?.restore > now ? dtek.restore : null;
+  const base = repair ?? (dtek?.end > now ? dtek.end : null) ?? sched.current?.e ?? null;
+  if (base == null) return null;
+  const plan = sched.events.find((x) => !x.possible && x.s <= base && base < x.e);
+  return { at: plan ? plan.e : base, approx: repair != null };
+}
+
 // For each actual outage — was it planned? how far off?
 export function classifyOutage(o, planned) {
   const dur = o.e - o.s;

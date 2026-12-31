@@ -2,7 +2,7 @@ import { settings, rooms, climateDevices, sensorGroups } from "./config.js";
 import { connectFirebase } from "./data.js";
 import {
   MIN, HOUR, DAY, hhmm, fmtDur, fmtHours, relDay, startOfDay, addDays,
-  outagesFromEvents, gridSince, scheduleNow, plannedForDay, plannedRange, planSegments, clip,
+  outagesFromEvents, gridSince, scheduleNow, restoreTime, plannedForDay, plannedRange, planSegments, clip,
   batteryEstimate, flattenHistory, outageStats, num, loadWatts,
 } from "./logic.js";
 
@@ -142,14 +142,11 @@ function renderHero({ live, gridOn, outages, sched, bat, t }) {
   } else {
     main = since ? fmtDur(t - since) : "";
     sub = since ? `з ${hhmm(since)}${relDay(since, t) !== "сьогодні" ? " " + relDay(since, t) : ""}` : "";
-    const cur = sched.current;
-    const dtekOn = dtekRestore(state.dtek, t);
-    const onAt = dtekOn ?? cur?.e ?? null;
+    const on = restoreTime(state.dtek, sched, t);
+    const onAt = on?.at ?? null;
     let planLine;
-    if (dtekOn) {
-      planLine = `ДТЕК: увімкнуть о <b>${relDay(dtekOn, t) === "сьогодні" ? "" : relDay(dtekOn, t) + " "}${hhmm(dtekOn)}</b> <span class="muted">· ще ${fmtDur(dtekOn - t)}</span>`;
-    } else if (cur) {
-      planLine = `За графіком увімкнуть о <b>${hhmm(cur.e)}</b> <span class="muted">· ще ${fmtDur(cur.e - t)}</span>`;
+    if (on) {
+      planLine = `Увімкнуть ${on.approx ? "орієнтовно " : ""}о <b>${dayTime(onAt, t)}</b> <span class="muted">· ще ${fmtDur(onAt - t)}</span>`;
     } else if (sched.next && sched.next.s - t < 30 * MIN) {
       planLine = `Раніше за графіком (план з ${hhmm(sched.next.s)})`;
     } else {
@@ -178,8 +175,6 @@ function renderHero({ live, gridOn, outages, sched, bat, t }) {
 // Найближча північ — «24:00», бо «00:00 завтра» легко сплутати з наступною ніччю.
 const dayTime = (ts, t) => ts === addDays(startOfDay(t), 1) ? "24:00"
   : `${hhmm(ts)}${relDay(ts, t) === "сьогодні" ? "" : " " + relDay(ts, t)}`;
-// Час увімкнення від ДТЕК: орієнтовне відновлення (аварійні) важливіше за кінець за графіком.
-const dtekRestore = (d, t) => (d?.restore > t ? d.restore : d?.end > t ? d.end : null);
 
 // Відключення за адресою від ДТЕК (аварійне/стабілізаційне/…) — окремо від графіка черги.
 const ADDRESS_KIND = { emergency: "аварійне", stabilization: "стабілізаційне", planned: "планові роботи", other: "за адресою" };
@@ -189,7 +184,7 @@ function addressAlert(d, t) {
   const until = d.restore > t ? d.restore : a.end > t ? a.end : null;
   return `<div class="hero__alert">
     <span class="tag tag--unplanned">${esc(ADDRESS_KIND[a.status] || "за адресою")}</span>
-    Відключення за вашою адресою${a.start ? ` з ${hhmm(a.start)}` : ""}${until ? ` · орієнтовно до <b>${hhmm(until)}</b>` : ""}
+    Відключення за вашою адресою${a.start ? ` з ${hhmm(a.start)}` : ""}${until ? ` · роботи орієнтовно до <b>${hhmm(until)}</b>` : ""}
     ${a.reason ? `<div class="muted small">${esc(a.reason)}</div>` : ""}
   </div>`;
 }
@@ -638,11 +633,12 @@ function lightOutlook({ gridOn, sched, t }) {
   const nextTxt = (n) => `${n.possible ? "можливе відключення" : "відключення"} ${hhmm(n.s)}–${hhmm(n.e)} (${fmtDur(n.e - n.s)})`;
   if (!state.schedule?.latest) return { cls: "", big: "Графік ще не надходив", sub: "" };
   if (gridOn === false) {
-    const onAt = dtekRestore(state.dtek, t) ?? cur?.e ?? null;
-    if (!onAt) return { cls: "off", big: "Світла немає", sub: "За графіком світло зараз має бути, часу увімкнення немає." };
+    const on = restoreTime(state.dtek, sched, t);
+    if (!on) return { cls: "off", big: "Світла немає", sub: "За графіком світло зараз має бути, часу увімкнення немає." };
+    const onAt = on.at;
     const after = sched.events.find((x) => x.s > onAt);
     return {
-      cls: "off", big: `Увімкнуть о ${dayTime(onAt, t)}`,
+      cls: "off", big: `Увімкнуть ${on.approx ? "орієнтовно " : ""}о ${dayTime(onAt, t)}`,
       sub: `Ще ${fmtDur(onAt - t)}.${after ? ` Потім світло до ${dayTime(after.s, t)}.` : ""}`,
     };
   }
